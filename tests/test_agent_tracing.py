@@ -1008,6 +1008,43 @@ async def test_wrapped_trace_is_single_trace():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_run_inside_span_opened_outside_any_trace_records_its_spans(streamed: bool):
+    """A ``NoOpSpan`` left current from outside any trace must not drop the run's spans."""
+    agent = Agent(
+        name="test_agent",
+        model=ScriptedModel(steps=[[get_text_message("first_test")]]),
+    )
+
+    with custom_span("app-helper"):
+        if streamed:
+            result = Runner.run_streamed(agent, input="first_test")
+            async for _ in result.stream_events():
+                pass
+        else:
+            await Runner.run(agent, input="first_test")
+
+    assert fetch_normalized_spans() == snapshot(
+        [
+            {
+                "workflow_name": "Agent workflow",
+                "children": [
+                    {
+                        "type": "agent",
+                        "data": {
+                            "name": "test_agent",
+                            "handoffs": [],
+                            "tools": [],
+                            "output_type": "str",
+                        },
+                    }
+                ],
+            }
+        ]
+    )
+
+
+@pytest.mark.asyncio
 async def test_parent_disabled_trace_disabled_agent_trace():
     with trace(workflow_name="test_workflow", disabled=True):
         agent = Agent(

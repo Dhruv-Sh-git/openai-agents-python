@@ -7,12 +7,15 @@ import threading
 from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..logger import logger
 from . import util
 from .processor_interface import TracingProcessor
 from .scope import Scope
+
+if TYPE_CHECKING:
+    from .spans import Span
 
 
 def _finish_on_generator_exit(trace: Trace) -> None:
@@ -39,6 +42,15 @@ def _finish_on_generator_exit(trace: Trace) -> None:
     try:
         trace.finish(reset_current=False)
     finally:
+        span_token: contextvars.Token[Span[Any] | None] | None = getattr(
+            trace, "_prev_span_token", None
+        )
+        if span_token is not None:
+            try:
+                Scope.reset_current_span(span_token)
+            except ValueError:
+                logger.debug("Skipping span context reset, token belongs to another context")
+            trace._prev_span_token = None  # type: ignore[attr-defined]
         token: contextvars.Token[Trace | None] | None = trace._prev_context_token  # type: ignore[attr-defined]
         if token is not None:
             try:
@@ -312,6 +324,7 @@ class ReattachedTrace(Trace):
         "group_id",
         "metadata",
         "_prev_context_token",
+        "_prev_span_token",
         "_started",
     )
 
@@ -330,6 +343,7 @@ class ReattachedTrace(Trace):
         self.group_id = group_id
         self.metadata = metadata
         self._prev_context_token: contextvars.Token[Trace | None] | None = None
+        self._prev_span_token: contextvars.Token[Span[Any] | None] | None = None
         self._started = False
 
     @property
@@ -353,11 +367,16 @@ class ReattachedTrace(Trace):
 
         if mark_as_current:
             self._prev_context_token = Scope.set_current_trace(self)
+            # A span left current from outside this trace must not parent or mask its spans.
+            self._prev_span_token = Scope.set_current_span(None)
 
     def finish(self, reset_current: bool = False):
         if not self._started:
             return
 
+        if reset_current and self._prev_span_token is not None:
+            Scope.reset_current_span(self._prev_span_token)
+            self._prev_span_token = None
         if reset_current and self._prev_context_token is not None:
             Scope.reset_current_trace(self._prev_context_token)
             self._prev_context_token = None
@@ -495,6 +514,7 @@ class TraceImpl(Trace):
         "group_id",
         "metadata",
         "_prev_context_token",
+        "_prev_span_token",
         "_processor",
         "_started",
     )
@@ -514,6 +534,7 @@ class TraceImpl(Trace):
         self.group_id = group_id
         self.metadata = metadata
         self._prev_context_token: contextvars.Token[Trace | None] | None = None
+        self._prev_span_token: contextvars.Token[Span[Any] | None] | None = None
         self._processor = processor
         self._started = False
 
@@ -539,6 +560,8 @@ class TraceImpl(Trace):
 
         if mark_as_current:
             self._prev_context_token = Scope.set_current_trace(self)
+            # A span left current from outside this trace must not parent or mask its spans.
+            self._prev_span_token = Scope.set_current_span(None)
 
     def finish(self, reset_current: bool = False):
         if not self._started:
@@ -546,6 +569,9 @@ class TraceImpl(Trace):
 
         self._processor.on_trace_end(self)
 
+        if reset_current and self._prev_span_token is not None:
+            Scope.reset_current_span(self._prev_span_token)
+            self._prev_span_token = None
         if reset_current and self._prev_context_token is not None:
             Scope.reset_current_trace(self._prev_context_token)
             self._prev_context_token = None

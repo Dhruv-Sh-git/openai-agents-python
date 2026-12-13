@@ -5,6 +5,7 @@ from typing import Any, cast
 
 import pytest
 
+from agents.tracing import custom_span
 from agents.tracing.processor_interface import TracingProcessor
 from agents.tracing.scope import Scope
 from agents.tracing.spans import Span
@@ -141,6 +142,45 @@ async def test_explicit_finish_from_another_context_still_raises(
     await asyncio.create_task(finish_elsewhere())
 
     Scope.set_current_trace(None)
+
+
+@pytest.mark.parametrize("new_trace", [_new_trace_impl, _new_reattached_trace])
+def test_recorded_trace_starts_without_the_callers_current_span(
+    new_trace: Callable[[], Trace],
+) -> None:
+    """A span left current from outside a trace must not parent or mask the trace's spans.
+
+    ``custom_span()`` opened while no trace is active returns a ``NoOpSpan`` that still becomes
+    current. A trace started inside it must hide that span while it is current and restore
+    it when it finishes.
+    """
+    Scope.set_current_trace(None)
+    Scope.set_current_span(None)
+
+    with custom_span("outside-any-trace") as outer:
+        assert Scope.get_current_span() is outer
+        with new_trace() as trace:
+            assert Scope.get_current_trace() is trace
+            assert Scope.get_current_span() is None
+        assert Scope.get_current_trace() is None
+        assert Scope.get_current_span() is outer
+
+    assert Scope.get_current_span() is None
+
+
+@pytest.mark.parametrize("new_trace", [_new_trace_impl, _new_reattached_trace])
+async def test_generator_close_restores_the_callers_current_span(
+    new_trace: Callable[[], Trace],
+) -> None:
+    Scope.set_current_trace(None)
+    Scope.set_current_span(None)
+
+    with custom_span("outside-any-trace") as outer:
+        generator = _traced_stream(new_trace)
+        assert await generator.asend(None) == 1
+        await generator.aclose()
+        assert Scope.get_current_span() is outer
+        assert Scope.get_current_trace() is None
 
 
 def test_no_op_trace_double_enter_logs_error(caplog) -> None:
